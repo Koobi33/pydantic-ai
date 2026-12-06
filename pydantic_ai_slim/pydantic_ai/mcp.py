@@ -1567,7 +1567,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # `list_changed` the server sends while it handles a request. A server without the method says so.
             if not (isinstance(e, McpError) and e.error.code == mcp_types.METHOD_NOT_FOUND):
                 warnings.warn(
-                    f'{self.label} did not open a `subscriptions/listen` stream ({e!r}), so cached tools, resources '
+                    f'{self.label} did not open a `subscriptions/listen` stream ({type(e).__name__}), so cached tools, resources '
                     'and prompts are refreshed only by `list_changed` notifications sent during a request.',
                     UserWarning,
                     stacklevel=4,
