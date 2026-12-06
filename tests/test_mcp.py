@@ -2815,7 +2815,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             await anyio.sleep_forever()
 
         server.middleware.append(refuse_listen)
-        monkeypatch.setattr(mcp_module, '_LISTEN_ACK_TIMEOUT_SECONDS', 0)
+        if answer == 'no_answer':
+            monkeypatch.setattr(mcp_module, '_LISTEN_ACK_TIMEOUT_SECONDS', 0)
 
         @server.tool()
         def first_tool() -> str:
@@ -2825,7 +2826,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             return 'second'
 
         toolset = MCPToolset(server)
-        with pytest.warns(UserWarning, match='did not open a `subscriptions/listen` stream'):
+        reason = 'TimeoutError' if answer == 'no_answer' else 'MCPError'
+        with pytest.warns(UserWarning, match=rf'did not open a `subscriptions/listen` stream \({reason}\)'):
             await toolset.__aenter__()
         try:
             assert [tool.name for tool in await toolset.list_tools()] == ['first_tool']
