@@ -1666,16 +1666,26 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
         async with self._enter_lock:
-            if self._running_count == 0 and self._kept_tools is None:
-                await self._open_session()
+            if self._kept_tools is None:
+                await self._open_or_reopen_session()
             self._running_count += 1
         return self
 
     async def _ensure_session(self) -> None:
         """Open the session unless it's open, for a toolset with a kept tool list, whose entering doesn't."""
         async with self._enter_lock:
-            if self._exit_stack is None:
-                await self._open_session()
+            await self._open_or_reopen_session()
+
+    async def _open_or_reopen_session(self) -> None:
+        """Open the session unless it's open, replacing one whose connection was lost; the caller holds `_enter_lock`."""
+        if self._exit_stack is not None:
+            if self.client.is_connected():
+                return
+            # The client stays on a lost connection for as long as it's held, so let go of it first.
+            # What ended the connection already reached the request that was in flight.
+            with suppress(Exception):
+                await self._close_session()
+        await self._open_session()
 
     async def _open_session(self) -> None:
         """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
@@ -1749,19 +1759,24 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
                 self._running_count -= 1
                 if self._running_count == 0 and self._exit_stack is not None:
-                    try:
-                        await self._exit_stack.aclose()
-                    finally:
-                        self._exit_stack = None
-                        self._server_info = None
-                        self._server_capabilities = None
-                        self._instructions = None
-                        self._session_run_context = None
-                        self._calling_run_contexts = None
-                        self._cached_tools = None
-                        self._cached_resources = None
-                        self._cached_prompts = None
+                    await self._close_session()
         return None
+
+    async def _close_session(self) -> None:
+        """Close the open session and forget what it said about the server; the caller holds `_enter_lock`."""
+        assert self._exit_stack is not None
+        try:
+            await self._exit_stack.aclose()
+        finally:
+            self._exit_stack = None
+            self._server_info = None
+            self._server_capabilities = None
+            self._instructions = None
+            self._session_run_context = None
+            self._calling_run_contexts = None
+            self._cached_tools = None
+            self._cached_resources = None
+            self._cached_prompts = None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""

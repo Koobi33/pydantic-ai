@@ -899,6 +899,38 @@ class TestMCPToolsetIntegration:
         finally:
             await client.aclose()
 
+    async def test_held_connection_reopens_after_network_error(self):
+        """A server that was away during one call is usable again once it's back, without leaving `async with agent:`."""
+        server: FastMCP[None] = FastMCP('restarting_server')
+
+        @server.tool
+        async def ping() -> str:
+            return 'pong'
+
+        app = server.http_app(stateless_http=True, json_response=True)
+        down = False
+
+        async def restarting_app(scope: Scope, receive: Receive, send: Send) -> None:
+            if down:
+                raise (httpx2 if MCP_SDK_V2 else httpx).ConnectError('All connection attempts failed')
+            await app(scope, receive, send)
+
+        client = _asgi_http_client(restarting_app)
+        toolset = MCPToolset('http://testserver/mcp', http_client=client)
+        agent = Agent(TestModel(call_tools=['ping']), toolsets=[toolset])
+        try:
+            async with app.router.lifespan_context(app), agent:
+                assert (await agent.run('ping')).output == '{"ping":"pong"}'
+                down = True
+                with pytest.raises(RuntimeError, match='All connection attempts failed'):
+                    await agent.run('ping')
+                down = False
+                assert (await agent.run('ping')).output == '{"ping":"pong"}'
+        finally:
+            await client.aclose()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
     async def test_aexit_called_before_aenter_raises(self, fastmcp_server: FastMCP[None]):
         """Calling `__aexit__` before any `__aenter__` should raise — `_running_count` is 0."""
         toolset = MCPToolset(fastmcp_server)
