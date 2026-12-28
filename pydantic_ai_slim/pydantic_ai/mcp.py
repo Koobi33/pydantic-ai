@@ -1568,10 +1568,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 'the server as part of an agent run, or through the copy `await toolset.for_run(ctx)` returns.'
             )
         async with self:
-            if self._kept_tools is not None:
-                # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open
-                # for as long as the toolset is entered, which an agent run does for its whole length.
-                await self._ensure_session()
+            # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open
+            # for as long as the toolset is entered, which an agent run does for its whole length. One that lost
+            # its connection in the meantime is replaced here too, at the first request that needs it.
+            await self._ensure_session()
             if (calling := self._calling_run_contexts) is None:
                 yield
                 return
@@ -1645,13 +1645,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # `RunContext` would pin the agent, toolset and transport until the server stops,
         # the run's span would be credited with sampling served for later runs, and a run a
         # handler starts would inherit the opening run's `user_id`.
-        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them,
+        # except when it replaces a lost session, which later runs will use after the run that needed it first.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
+        detached = keeps_connection or self._initialized
         with (
-            set_current_run_context(None) if keeps_connection else nullcontext(),
-            _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
-            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
+            set_current_run_context(None) if detached else nullcontext(),
+            _usage_attribution.accumulate(None) if detached else nullcontext(),
+            _run_user.bind_user_id(None) if detached else nullcontext(),
         ):
             if _MCP_SDK_V2:
                 await _hold_client(self.client, exit_stack)
@@ -1672,10 +1674,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return self
 
     async def _ensure_session(self) -> None:
-        """Open the session unless it's open, for a toolset with a kept tool list, whose entering doesn't."""
+        """Open the session unless it's open, replacing one that lost its connection."""
         async with self._enter_lock:
-            if self._exit_stack is None:
-                await self._open_session()
+            if self._exit_stack is not None:
+                if self.client.is_connected():
+                    return
+                lost, self._exit_stack = self._exit_stack, None
+                # What the lost session said about the server stays until a new one replaces it: other runs still use it.
+                with anyio.CancelScope(shield=True), suppress(Exception):
+                    await lost.aclose()
+            await self._open_session()
 
     async def _open_session(self) -> None:
         """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
@@ -1738,6 +1746,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             self._instructions = instructions
             self._session_run_context = session_run_context
             self._calling_run_contexts = [] if keeps_connection else None
+            self._cached_tools = self._cached_resources = self._cached_prompts = None
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
@@ -1748,9 +1757,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 if self._running_count == 0:
                     raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
                 self._running_count -= 1
-                if self._running_count == 0 and self._exit_stack is not None:
+                if self._running_count == 0:
                     try:
-                        await self._exit_stack.aclose()
+                        if self._exit_stack is not None:
+                            await self._exit_stack.aclose()
                     finally:
                         self._exit_stack = None
                         self._server_info = None

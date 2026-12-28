@@ -899,6 +899,53 @@ class TestMCPToolsetIntegration:
         finally:
             await client.aclose()
 
+    async def test_held_connection_reopens_after_network_error(self, monkeypatch: pytest.MonkeyPatch):
+        """A server that was away during one call is usable again once it's back, without leaving `async with agent:`."""
+        server: FastMCP[None] = FastMCP('restarting_server')
+
+        @server.tool
+        async def ping() -> str:
+            return 'pong'
+
+        app = server.http_app(stateless_http=True, json_response=True)
+        connect_error = (httpx2 if MCP_SDK_V2 else httpx).ConnectError
+        down = False
+
+        async def restarting_app(scope: Scope, receive: Receive, send: Send) -> None:
+            if down:
+                raise connect_error('All connection attempts failed')
+            await app(scope, receive, send)
+
+        client = _asgi_http_client(restarting_app)
+        toolset = MCPToolset('http://testserver/mcp', http_client=client)
+        connect_session = toolset.client.transport.connect_session
+        opened_in: list[RunContext[object] | None] = []
+
+        def recording_connect_session(**kwargs: Any) -> Any:
+            opened_in.append(get_current_run_context())
+            return connect_session(**kwargs)
+
+        monkeypatch.setattr(toolset.client.transport, 'connect_session', recording_connect_session)
+        agent = Agent(TestModel(call_tools=['ping']), toolsets=[toolset])
+        try:
+            async with app.router.lifespan_context(app), agent:
+                assert (await agent.run('ping')).output == '{"ping":"pong"}'
+                down = True
+                for _ in range(2):
+                    with pytest.raises((RuntimeError, connect_error), match='All connection attempts failed'):
+                        await agent.run('ping')
+                # The tools are known from before, so a run that calls none of them doesn't need the server.
+                assert (await agent.run('hi', model=TestModel(call_tools=[]))).output == 'success (no tool calls)'
+                down = False
+                assert (await agent.run('ping')).output == '{"ping":"pong"}'
+        finally:
+            await client.aclose()
+        # Later runs use the new connection too, so it isn't opened in the context of the run that needed it first.
+        assert len(opened_in) > 1
+        assert all(run_context is None for run_context in opened_in)
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
     async def test_aexit_called_before_aenter_raises(self, fastmcp_server: FastMCP[None]):
         """Calling `__aexit__` before any `__aenter__` should raise — `_running_count` is 0."""
         toolset = MCPToolset(fastmcp_server)
