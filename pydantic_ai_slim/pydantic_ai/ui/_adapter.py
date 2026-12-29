@@ -1671,6 +1671,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 await self._save_conversation(event.result)
             yield event
 
+    def _client_answers_approvals(self) -> bool:
+        """Whether the client is asked for approvals and can send the answers.
+
+        An approval it can't answer doesn't hold up its next message.
+        """
+        return False
+
     async def _load_conversation(
         self, conversation_id: str | None, deferred_tool_results: DeferredToolResults | None
     ) -> Conversation | None:
@@ -1693,7 +1700,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         )
         if deferred_tool_results is not None:
             _reject_answers_for_calls_not_pending(turn, deferred_tool_results, waiting_on=waiting_on)
-        elif turn.new_turn:
+        elif turn.new_turn and self._client_answers_approvals():
             _reject_new_turn_before_approvals(turn, waiting_on)
         new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
         # A copy of the kept history, since a capability can change the run's messages in place, and the save

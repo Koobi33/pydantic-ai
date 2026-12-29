@@ -597,6 +597,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         entry_id = forwarded_props.get('pydanticAiEntryId') if is_str_dict(forwarded_props) else None
         return entry_id if isinstance(entry_id, str) else None
 
+    def _client_answers_approvals(self) -> bool:
+        return HAS_INTERRUPTS
+
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:
         """Translate AG-UI `RunAgentInput.resume[]` into Pydantic AI `DeferredToolResults`.

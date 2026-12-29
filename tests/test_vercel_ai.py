@@ -17366,6 +17366,30 @@ async def test_conversation_store_tool_approval():
     )
 
 
+@pytest.mark.parametrize('sdk_version, still_waiting', [(5, []), (6, ['del-1'])])
+async def test_conversation_store_new_message_while_an_approval_is_pending(
+    sdk_version: Literal[5, 6], still_waiting: list[str]
+):
+    """A new message doesn't drop a waiting approval, unless the client has no way to answer it.
+
+    See https://github.com/pydantic/pydantic-ai/issues/20794.
+    """
+    agent, _, _ = server_history_agent()
+    store = InMemoryConversationStore()
+    errors: list[str] = []
+    for text in 'delete a.txt', 'hello':
+        message = UIMessage(id=text, role='user', parts=[TextUIPart(text=text)])
+        run_input = SubmitMessage(id='chat', messages=[message])
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=sdk_version, conversation_store=store)
+        errors += [chunk.error_text async for chunk in adapter.run_stream() if isinstance(chunk, ErrorChunk)]
+
+    assert len(errors) == len(still_waiting)
+    conversation = await store.load('chat')
+    assert conversation is not None
+    waiting_on = conversation.deferred_tool_requests or DeferredToolRequests()
+    assert [call.tool_call_id for call in waiting_on.approvals] == still_waiting
+
+
 async def _answer_pending_delete(held: str, *approved: bool) -> tuple[list[Any], list[str]]:
     """Answer the pending `delete_file` call with one `approval-responded` part per `approved` value.
 
