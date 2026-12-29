@@ -358,7 +358,8 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     `openai_transport='websocket'`, records a digest of its parts and the history it was created from as
     [`ModelResponse.history_digest`][pydantic_ai.messages.ModelResponse.history_digest], and if a
     history processor or compaction has changed either since, the full history is sent instead. The same goes
-    for a response without a digest, as there's no telling whether it has changed.
+    for a response without a digest, as there's no telling whether it has changed, and for one older than 30 days,
+    as OpenAI deletes stored responses after that by default.
     A history missing its earlier messages counts as changed too, so pass
     [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] rather than
     [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages], or the model won't see what

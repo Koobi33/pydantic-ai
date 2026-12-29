@@ -759,7 +759,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
     sends it back by its ID for 5 minutes after the response completed, and after that sends
-    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    the response without item IDs. Any response older than 30 days is also sent without them, as
+    that's how long OpenAI stores responses by default. `OpenAIProvider` enables it, and it is off for an Azure
     client. Turning it off drops the empty reasoning item and always sends the response's
     other items by their IDs, which OpenAI rejects, so only do that for another server that
     accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.

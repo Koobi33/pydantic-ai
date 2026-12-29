@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -5920,6 +5920,29 @@ async def test_openai_previous_response_id_auto_continues_an_unchanged_history_a
     second_request = get_mock_responses_kwargs(mock_client)[1]
     assert second_request['previous_response_id'] == 'resp_1'
     assert [item.get('content') for item in second_request['input']] == ['Again']
+
+
+def _received_days_ago(messages: list[ModelMessage], days: int, *, naive: bool = False) -> list[ModelMessage]:
+    received = datetime.now(UTC) - timedelta(days=days)
+    timestamp = received.replace(tzinfo=None) if naive else received
+    return [replace(m, timestamp=timestamp) if isinstance(m, ModelResponse) else m for m in messages]
+
+
+@pytest.mark.parametrize('naive', [False, True])
+async def test_openai_previous_response_id_auto_resends_past_the_retention(allow_model_requests: None, naive: bool):
+    """Not a VCR test: OpenAI deletes a stored response after 30 days, so an older one is resent rather than continued."""
+    mock_client = MockOpenAIResponses.create_mock([_text_reply(f'resp_{n}', 'reply') for n in range(1, 4)])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+    first = await agent.run('Hello')
+
+    await agent.run('Again', message_history=_received_days_ago(first.all_messages(), 29, naive=naive))
+    await agent.run('Again', message_history=_received_days_ago(first.all_messages(), 30, naive=naive))
+
+    _, continued, resent = get_mock_responses_kwargs(mock_client)
+    assert continued['previous_response_id'] == 'resp_1'
+    assert 'previous_response_id' not in resent
+    assert [item.get('content') for item in resent['input']] == snapshot(['Hello', 'reply', 'Again'])
 
 
 _LOOKUP_KIND = ToolKind('test_openai_responses', 'lookup')
@@ -12979,6 +13002,49 @@ async def test_openai_responses_image_generation_store_false(
     _, second_request = request_capture.bodies('/v1/responses')
     second_input = cast(list[dict[str, Any]], second_request['input'])
     assert [item.get('type', 'message') for item in second_input] == snapshot(['message', 'reasoning', 'message'])
+
+
+async def test_openai_responses_replays_without_item_ids_past_the_retention(allow_model_requests: None):
+    """Not a VCR test: OpenAI deletes stored items after 30 days, so older ones are replayed without their IDs.
+
+    An image generation call can only be sent back by its ID, so it's left out.
+    """
+    mock_client = MockOpenAIResponses.create_mock([_text_reply('resp_2', 'Red.'), _text_reply('resp_3', 'Red.')])
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Draw a red circle.')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart('', id='rs_1', signature='encrypted', provider_name='openai'),
+                NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_1', provider_name='openai'),
+                NativeToolReturnPart(
+                    tool_name='image_generation',
+                    content={'status': 'completed'},
+                    tool_call_id='ig_1',
+                    provider_name='openai',
+                ),
+                TextPart('Here it is.', id='msg_1'),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    for days in (29, 30):
+        await Agent(model).run('What color is it?', message_history=_received_days_ago(history, days))
+
+    stored, expired = get_mock_responses_kwargs(mock_client)
+    assert [(item.get('type', 'message'), item.get('id')) for item in stored['input']] == snapshot(
+        [
+            ('message', None),
+            ('reasoning', 'rs_1'),
+            ('image_generation_call', 'ig_1'),
+            ('message', 'msg_1'),
+            ('message', None),
+        ]
+    )
+    assert [(item.get('type', 'message'), item.get('id')) for item in expired['input']] == snapshot(
+        [('message', None), ('reasoning', None), ('message', None), ('message', None)]
+    )
 
 
 async def test_openai_responses_history_with_combined_tool_call_id(allow_model_requests: None, openai_api_key: str):

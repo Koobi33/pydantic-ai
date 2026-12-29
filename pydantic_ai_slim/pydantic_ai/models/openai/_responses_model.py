@@ -9,7 +9,7 @@ import warnings
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
@@ -2885,7 +2885,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # continuing would silently drop the change: resend everything instead.
         if not self._history_known_unchanged(response, prior_messages, chained_instructions):
             return True
-        # An expired background response's stored items may be gone, so chaining to it would fail
+        # An expired response's stored items may be gone, so chaining to it would fail
         # the request the same way replaying its item IDs would; replay the history instead.
         if self._is_expired_background_response(response):
             return False
@@ -3287,11 +3287,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     context.openai_messages.append(additional_tools)
 
     def _is_expired_background_response(self, message: ModelResponse) -> bool:
-        """Whether a background response's stored items may be gone, so it must replay without item IDs.
+        """Whether a response's stored items may be gone, so it must replay without item IDs.
 
-        Only where `openai_responses_background_items_expire` is on, for this provider's
-        own background responses holding an empty reasoning item. OpenAI
-        [documents](https://developers.openai.com/api/docs/guides/your-data) roughly
+        Only where `openai_responses_background_items_expire` is on, for this provider's own
+        responses. OpenAI [documents](https://developers.openai.com/api/docs/guides/your-data)
+        30 days of storage by default, so any response is past the limit after that.
+
+        A background response holding an empty reasoning item is past it sooner. OpenAI documents roughly
         10 minutes of storage for background responses unless `store=true` was set explicitly,
         which the adapter leaves out by default and a saved history does not record, so the
         cutoff is 5 minutes from `completed_at` either way. A response with a summary and no
@@ -3303,6 +3305,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             or message.provider_name != self.system
         ):
             return False
+        # Historical messages may carry naive timestamps; assume UTC so the subtraction is well-defined.
+        timestamp = message.timestamp
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        if _now_utc() - timestamp >= timedelta(days=30):
+            return True
         provider_details = message.provider_details or {}
         if not provider_details.get('background'):
             return False
@@ -3970,7 +3978,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and (should_send_item_id or raw_content or (context.send_item_ids and signature))
         ):
             self._map_thinking_to_reasoning_item(
-                item, item.id, signature, raw_content, response_context, context, send_id=from_same_provider
+                item,
+                item.id,
+                signature,
+                raw_content,
+                response_context,
+                context,
+                send_id=from_same_provider and not response_context.expired_background_reasoning,
             )
         else:
             thinking_text, carry_in_user_turn = render_replayed_thinking(item.content, profile)
@@ -4295,7 +4309,7 @@ class _ResponsesMapModelResponseContext:
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None
     carried_thinkings: list[str] = field(default_factory=list[str])
     expired_background_reasoning: bool = False
-    """Whether this is an old OpenAI background response whose stored items may be gone, so it
+    """Whether this is an old OpenAI response whose stored items may be gone, so it
     replays without item IDs and without its empty reasoning item (see `_is_expired_background_response`)."""
     background_reasoning_by_id: bool = False
     """Whether this is a background response under the expire flag, so its empty reasoning item goes

@@ -495,7 +495,7 @@ An encrypted [`CompactionPart`][pydantic_ai.messages.CompactionPart] ends the re
 Don't continue, through `openai_previous_response_id`, a response from a model before GPT-5.6 whose request named a revealed tool in [`tool_choice`][pydantic_ai.settings.ModelSettings.tool_choice]: that request declares the tool in `tools` instead of its `additional_tools` item (see [Tool Choice](../tools-advanced.md#tool-choice)), so the tool isn't in the response's stored input.
 
 !!! note
-    Referencing a response requires it to have been stored. OpenAI stores responses by default; if you've disabled storage via [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store] or your organization has Zero Data Retention enabled, chaining is unavailable over HTTP and the full message history must be sent on every request. On a [Responses WebSocket](#responses-websockets), a request can continue from the latest response on its lane without storage.
+    Referencing a response requires it to have been stored. OpenAI stores responses for 30 days by default, so `'auto'` sends the full history when the latest response is older than that. If you've disabled storage via [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store] or your organization has Zero Data Retention enabled, chaining is unavailable over HTTP and the full message history must be sent on every request. On a [Responses WebSocket](#responses-websockets), a request can continue from the latest response on its lane without storage.
 
 #### Using durable conversations
 
@@ -657,6 +657,8 @@ A background response that Pydantic AI polls for carries no encrypted reasoning 
 - Web search calls are still sent.
 - A code interpreter call is sent as a function call with its code and status, but not its output.
 - File search, image generation, and MCP calls are left out, because Pydantic AI can only send them back by ID.
+
+Any other response is sent this way once it's older than 30 days, which is how long OpenAI stores responses by default.
 
 The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting. All of this applies to models that use `OpenAIProvider`, not to Azure. To turn it off for another server behind `OpenAIProvider(base_url=...)`, set [`openai_responses_background_items_expire`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_background_items_expire] to `False` in the profile: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`. The empty reasoning item is then dropped and the response's other items always go back by their IDs, which OpenAI rejects, so only do this for a server that accepts it.
 
