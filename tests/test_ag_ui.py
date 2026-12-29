@@ -15101,6 +15101,28 @@ async def test_conversation_store_rejects_a_resume_for_a_call_not_pending():
     )
 
 
+@pytestmark_interrupts
+async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pending():
+    """A message from a client that doesn't know about the approval, such as a reloaded page, doesn't drop it.
+
+    See https://github.com/pydantic/pydantic-ai/issues/20794.
+    """
+    agent, requests, deleted = server_history_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='delete a.txt'), thread_id='thread'))
+
+    events = await _stored_turn(agent, store, create_input(UserMessage(id='u2', content='hello'), thread_id='thread'))
+
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            "The stored conversation is waiting for an approval of 1 tool call(s): delete_file ('del-1'). Approve or deny them before adding to the conversation."
+        ]
+    )
+    assert len(requests) == 1
+    await _stored_turn(agent, store, create_input(thread_id='thread', resume=_approve('del-1')))
+    assert deleted == ['a.txt']
+
+
 async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_tool_result():
     """A response calls a server tool and a frontend tool; the store gets each return once after the client sends the frontend result.
 
