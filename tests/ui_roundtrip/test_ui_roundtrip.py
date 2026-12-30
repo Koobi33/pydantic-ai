@@ -57,8 +57,9 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -109,7 +110,8 @@ from pydantic_ai.models.function import (
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -1920,6 +1922,37 @@ async def test_vercel_skipped_tool_call_never_reaches_on_tool_call(js_driver: JS
             'resultProviderMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
         }
     )
+
+
+@pytest.mark.parametrize('saved', [True, False])
+async def test_vercel_unsaved_turn_never_reaches_on_tool_call(saved: bool, js_driver: JSDriver) -> None:
+    """With a `conversation_store`, a frontend tool call reaches `onToolCall` only if its turn is saved."""
+    session = f'unsaved-turn-{saved}'
+    store = InMemoryConversationStore()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        if not saved:
+            # Another request saves its turn while this one runs, so this one's save is refused.
+            other_turn: list[ModelMessage] = [ModelRequest.user_text_prompt('From another tab')]
+            await store.save(Conversation(messages=other_turn, conversation_id=session))
+        yield {0: DeltaToolCall(name='frontend_tool', json_args='{"query": "hi"}', tool_call_id='call_1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        toolsets=[ExternalToolset([ToolDefinition(name='frontend_tool')])],
+        output_type=[str, DeferredToolRequests],
+    )
+    client = VercelClient(js_driver, session, {})
+    adapter = VercelAIAdapter(
+        agent, VercelAIAdapter.build_run_input(client.submit('Hello', None)), sdk_version=6, conversation_store=store
+    )
+    encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream())]
+    # Straight to the driver: `Client.receive` asserts the client finished without an error.
+    result = js_driver.request('vercel.receive', session=session, **client.stream(encoded))
+
+    assert result['toolCalls'] == (['call_1'] if saved else [])
+    [tool_part] = [part for part in result['messages'][-1]['parts'] if part['type'] == 'tool-frontend_tool']
+    assert tool_part['state'] == ('input-available' if saved else 'output-error')
 
 
 async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_driver: JSDriver) -> None:

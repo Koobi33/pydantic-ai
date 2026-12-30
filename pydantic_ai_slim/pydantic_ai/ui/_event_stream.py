@@ -206,6 +206,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     A [`UIAdapter`][pydantic_ai.ui.UIAdapter] run seeds it with the stamps in the run's message history.
     """
+    _client_tools: set[str] = field(default_factory=set[str], init=False)
+    """The tools whose calls the client may only run once the run is saved; an adapter with a `conversation_store` sets it."""
     _hidden_part_indices: set[int] = field(default_factory=set[int], init=False)
     """Indices of the streamed parts of the current response the client is sent nothing for."""
     _hidden_calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart], init=False)

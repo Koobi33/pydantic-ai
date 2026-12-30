@@ -1048,10 +1048,15 @@ class _RecordToolUIVisibility(AbstractCapability[AgentDepsT]):
     _safe_at_runtime: ClassVar[bool] = True
 
     visibilities: dict[str, ToolUIVisibility]
+    client_tools: set[str]
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         for tool_def in tool_defs:
             record_tool_ui_visibility(self.visibilities, tool_def.name, tool_def.ui_visibility)
+        self.client_tools.clear()
+        # A handler can wait during the run for the client's result, so the client has to see those calls right away.
+        if ctx.root_capability is None or not ctx.root_capability._handles_deferred_tool_calls(ctx):
+            self.client_tools.update(tool_def.name for tool_def in tool_defs if tool_def.kind == 'external')
         return tool_defs
 
 
@@ -1338,6 +1343,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     those protocols. Persist the ref server-side and pass an authorized `workspace=` instead.
     """
 
+    _client_tools: set[str] = field(default_factory=set[str], init=False, repr=False)
+    """The external tools of the current step whose calls end the run, by name."""
     _tool_ui_visibilities: dict[str, ToolUIVisibility] = field(
         default_factory=dict[str, ToolUIVisibility], init=False, repr=False
     )
@@ -1816,9 +1823,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             on_cancel: Optional callback function called when the agent run ends in first-party cancellation.
                 The callback receives the [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] and can optionally yield additional protocol-specific events.
         """
+        event_stream = self.build_event_stream()
         if self.conversation_store is not None:
             on_complete = self._announce_saved_entries(on_complete)
-        event_stream = self.build_event_stream()
+            event_stream._client_tools = self._client_tools  # pyright: ignore[reportPrivateUsage]
         event_stream.default_ui_visibility = self.default_ui_visibility
         # Shared, as the run fills it in from its history once the stream starts: see `_seed_tool_ui_visibilities`.
         event_stream._tool_ui_visibilities = self._tool_ui_visibilities  # pyright: ignore[reportPrivateUsage]
@@ -2039,7 +2047,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         Warns when the client holds the history and the default isn't `'public'`.
         """
-        recorder = _RecordToolUIVisibility[AgentDepsT](self._tool_ui_visibilities)
+        recorder = _RecordToolUIVisibility[AgentDepsT](self._tool_ui_visibilities, self._client_tools)
         if self.default_ui_visibility == 'public':
             return [recorder]
         if self._client_holds_history:

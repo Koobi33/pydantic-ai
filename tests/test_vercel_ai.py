@@ -25,6 +25,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    HandleDeferredToolCalls,
     NativeTool,
     ProcessHistory,
     RaiseContentFilterError,
@@ -160,7 +161,7 @@ with try_import() as starlette_import_successful:
     from starlette.requests import Request
     from starlette.responses import Response, StreamingResponse
 
-    from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent
+    from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent, OnCompleteFunc
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
     from pydantic_ai.ui.vercel_ai._utils import (
         dump_provider_metadata,
@@ -206,6 +207,7 @@ with try_import() as starlette_import_successful:
         SourceUrlChunk,
         TextEndChunk,
         ToolInputStartChunk,
+        ToolOutputAvailableChunk,
     )
 
 with try_import() as openai_import_successful:
@@ -17545,6 +17547,152 @@ async def test_conversation_store_conflict_asks_the_client_to_reload():
     conversation = await store.load('chat')
     assert conversation is not None
     assert conversation_view(conversation.messages) == snapshot(['user-prompt: hi', 'text: ok'])
+
+
+async def _frontend_tool_turn(
+    store: InMemoryConversationStore,
+    calls: DeltaToolCalls | None = None,
+    *,
+    sdk_version: Literal[5, 6] = 6,
+    capabilities: Sequence[AbstractCapability[object]] = (),
+    on_complete: OnCompleteFunc[BaseChunk] | None = None,
+) -> list[str]:
+    """A stored turn whose model calls the frontend tool `get_location`.
+
+    Returns its tool chunks as `type call-id`, and the chunks that say the turn was saved or failed. A call made
+    available before the turn was saved says so.
+    """
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        called = {part.tool_name for message in messages for part in message.parts if isinstance(part, ToolCallPart)}
+        if 'load_capability' not in called and any(tool.name == 'load_capability' for tool in info.function_tools):
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "page"}', tool_call_id='load-1')}
+        elif 'get_location' not in called:
+            yield calls or {0: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='loc-1')}
+        else:
+            yield 'ok'
+
+    agent = Agent(
+        FunctionModel(stream_function=model),
+        toolsets=[ExternalToolset([ToolDefinition(name='get_location')])],
+        capabilities=capabilities,
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain
+    def get_time() -> str:
+        return 'noon'
+
+    adapter = VercelAIAdapter(
+        agent, SubmitMessage(id='chat', messages=[_HI]), sdk_version=sdk_version, conversation_store=store
+    )
+    shown: list[str] = []
+    async for chunk in adapter.run_stream(on_complete=on_complete):
+        data = chunk.model_dump()
+        if data['type'].startswith('tool-') and data['type'] != 'tool-input-delta':
+            early = data['type'] == 'tool-input-available' and await store.read_record('chat') is None
+            shown.append(f'{data["type"]} {data["tool_call_id"]}{" before the save" if early else ""}')
+        elif data['type'] in ('data-conversation-saved', 'error'):
+            shown.append(data['type'])
+    return shown
+
+
+class _ConflictingStore(InMemoryConversationStore):
+    """A store in which another request saves its turn of the conversation just before this one."""
+
+    async def save(self, *args: Any, **kwargs: Any) -> list[ConversationEntry]:
+        other_turn: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='from another tab')])]
+        await super().save(Conversation(messages=other_turn, conversation_id='chat'))
+        return await super().save(*args, **kwargs)
+
+
+@pytest.mark.parametrize('refused', ['conflict', 'store error'])
+async def test_conversation_store_refused_turn_doesnt_have_the_client_run_its_tool(refused: str):
+    """A frontend tool call of a turn that wasn't saved closes as a discarded call, so `onToolCall` doesn't run it."""
+    store = _ConflictingStore() if refused == 'conflict' else _FailingStore('save', UserError('No space left.'))
+
+    assert await _frontend_tool_turn(store) == snapshot(['tool-input-start loc-1', 'tool-input-error loc-1', 'error'])
+
+
+async def test_conversation_store_refused_turn_on_sdk_v5():
+    """AI SDK v5 has no `tool-input-error` to close a discarded call with, so the call doesn't wait for the save."""
+    assert await _frontend_tool_turn(_ConflictingStore(), sdk_version=5) == snapshot(
+        [
+            'tool-input-start loc-1',
+            'tool-input-available loc-1 before the save',
+            'tool-output-error loc-1',
+            'error',
+        ]
+    )
+
+
+async def test_conversation_store_saves_before_the_client_runs_its_tool():
+    """A frontend tool call is made available once the turn is saved; a server tool's call doesn't wait for it."""
+    calls = {
+        0: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='loc-1'),
+        1: DeltaToolCall(name='get_time', json_args='{}', tool_call_id='time-1'),
+    }
+
+    assert await _frontend_tool_turn(InMemoryConversationStore(), calls) == snapshot(
+        [
+            'tool-input-start loc-1',
+            'tool-input-start time-1',
+            'tool-input-available time-1 before the save',
+            'tool-output-available time-1',
+            'tool-input-available loc-1',
+            'data-conversation-saved',
+        ]
+    )
+
+
+async def test_conversation_store_makes_a_call_available_when_a_capability_replaces_the_output():
+    """A saved turn leaves no frontend tool call open, also when its result isn't the `DeferredToolRequests` any more."""
+
+    class ReplaceOutput(AbstractCapability[object]):
+        async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            return replace(result, output='handled elsewhere')
+
+    assert await _frontend_tool_turn(InMemoryConversationStore(), capabilities=[ReplaceOutput()]) == snapshot(
+        ['tool-input-start loc-1', 'tool-input-available loc-1', 'data-conversation-saved']
+    )
+
+
+async def test_conversation_store_makes_a_call_available_before_on_complete():
+    """`on_complete` can answer a frontend tool call, so the call is available by then."""
+
+    async def on_complete(_result: AgentRunResult[Any]) -> AsyncIterator[BaseChunk]:
+        yield ToolOutputAvailableChunk(tool_call_id='loc-1', output='Lisbon')
+
+    assert await _frontend_tool_turn(InMemoryConversationStore(), on_complete=on_complete) == snapshot(
+        [
+            'tool-input-start loc-1',
+            'tool-input-available loc-1',
+            'data-conversation-saved',
+            'tool-output-available loc-1',
+        ]
+    )
+
+
+@pytest.mark.parametrize('loaded', ['from the start', 'during the run'])
+async def test_conversation_store_doesnt_hold_back_a_call_a_handler_can_answer(loaded: str):
+    """A `HandleDeferredToolCalls` handler can wait for the client's result, so the call can't wait for the save."""
+
+    async def answer(_ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(calls={call.tool_call_id: 'Lisbon' for call in requests.calls})
+
+    handler = HandleDeferredToolCalls[object](
+        answer, id='page', description='Answers page tools.', defer_loading=loaded == 'during the run'
+    )
+    chunks = await _frontend_tool_turn(InMemoryConversationStore(), capabilities=[handler])
+
+    assert [chunk for chunk in chunks if 'load-1' not in chunk] == snapshot(
+        [
+            'tool-input-start loc-1',
+            'tool-input-available loc-1 before the save',
+            'tool-output-available loc-1',
+            'data-conversation-saved',
+        ]
+    )
 
 
 async def test_conversation_store_scope():

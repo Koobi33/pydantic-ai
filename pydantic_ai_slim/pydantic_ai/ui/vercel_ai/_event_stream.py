@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
@@ -36,9 +37,9 @@ from ...messages import (
     ToolReturnPart,
 )
 from ...output import OutputDataT
-from ...run import AgentRunResultEvent
+from ...run import AgentRunResult, AgentRunResultEvent
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import UIEventStream
+from .. import OnCompleteFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
@@ -142,7 +143,8 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     result arrives, so `tool-input-error` is emitted there instead of `tool-output-error`.
     """
     _streamed_call_parts: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
-    """Tool call parts seen at `PartEndEvent` time, kept until `_handle_tool_call` takes over.
+    """Tool call parts seen at `PartEndEvent` time, kept until `_handle_tool_call` takes over, or, for a call in
+    `_client_tools`, until the run is saved.
 
     Used by `_handle_tool_result` to backfill `tool-input-available` if the agent raises
     before the call event fires (e.g. output-tool `UnexpectedModelBehavior` with no prior
@@ -179,6 +181,16 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         if self.cancelled is None:
             yield FinishChunk(finish_reason=self._finish_reason)
         yield DoneChunk()
+
+    async def _dispatch_on_complete(
+        self, on_complete: OnCompleteFunc[BaseChunk] | None, result: AgentRunResult[Any]
+    ) -> AsyncGenerator[BaseChunk, None]:
+        # The run is saved, so the client can run the calls `_handle_tool_call` held back.
+        for part in [part for part in self._streamed_call_parts.values() if part.tool_name in self._client_tools]:
+            yield self._tool_input_available_chunk(self._streamed_call_parts.pop(part.tool_call_id))
+        async with aclosing(super()._dispatch_on_complete(on_complete, result)) as events:
+            async for event in events:
+                yield event
 
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[BaseChunk]:
         pydantic_reason = event.result.response.finish_reason
@@ -442,6 +454,12 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # emitted. For a call skipped because a final result was already processed, the input
         # streamed in this run: keep the stash so `_handle_tool_result` backfills the chunk.
         if event.args_valid is None:
+            return
+
+        # The client runs this call as soon as it's available, so it waits in `_streamed_call_parts` until the run is
+        # saved: see `_dispatch_on_complete`. A run that isn't saved closes it as a discarded call, which v5 can't do.
+        if self.sdk_version >= 6 and event.args_valid and part.tool_name in self._client_tools:
+            self._streamed_call_parts[part.tool_call_id] = part
             return
 
         # We own the input-chunk lifecycle from here. Drop the stash so `_handle_tool_result`
